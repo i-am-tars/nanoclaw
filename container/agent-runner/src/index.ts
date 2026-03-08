@@ -59,6 +59,88 @@ const IPC_INPUT_DIR = '/workspace/ipc/input';
 const IPC_INPUT_CLOSE_SENTINEL = path.join(IPC_INPUT_DIR, '_close');
 const IPC_POLL_MS = 500;
 
+// Max transcript size before we force a fresh session (bytes).
+// The Kiro API rejects requests when the full context is too large.
+// 500KB of transcript ≈ 80% of the context window — compact before hitting the wall.
+const MAX_TRANSCRIPT_BYTES = 512_000;
+
+/**
+ * Check if the current session transcript is too large.
+ * Returns the transcript size in bytes, or 0 if not found.
+ */
+function getTranscriptSize(sessionId: string | undefined): number {
+  if (!sessionId) return 0;
+
+  const transcriptPath = `/home/node/.claude/projects/-workspace-group/${sessionId}.jsonl`;
+  try {
+    return fs.statSync(transcriptPath).size;
+  } catch {
+    return 0;
+  }
+}
+
+/**
+ * Archive the current session and extract a summary for carry-over.
+ * Returns a context preamble string to prepend to the next prompt,
+ * or null if no summary is available.
+ */
+function archiveAndSummarize(sessionId: string, assistantName?: string): string | null {
+  const transcriptPath = `/home/node/.claude/projects/-workspace-group/${sessionId}.jsonl`;
+
+  // Archive the conversation (same logic as PreCompact hook)
+  try {
+    if (fs.existsSync(transcriptPath)) {
+      const content = fs.readFileSync(transcriptPath, 'utf-8');
+      const messages = parseTranscript(content);
+      if (messages.length > 0) {
+        const summary = getSessionSummary(sessionId, transcriptPath);
+        const name = summary ? sanitizeFilename(summary) : generateFallbackName();
+        const conversationsDir = '/workspace/group/conversations';
+        fs.mkdirSync(conversationsDir, { recursive: true });
+        const date = new Date().toISOString().split('T')[0];
+        const filename = `${date}-${name}.md`;
+        const filePath = path.join(conversationsDir, filename);
+        const markdown = formatTranscriptMarkdown(messages, summary, assistantName);
+        fs.writeFileSync(filePath, markdown);
+        log(`Archived conversation before session reset: ${filePath}`);
+      }
+    }
+  } catch (err) {
+    log(`Failed to archive before reset: ${err instanceof Error ? err.message : String(err)}`);
+  }
+
+  // Try to get the session summary for carry-over
+  const summary = getSessionSummary(sessionId, transcriptPath);
+  if (summary) {
+    return `[CONTEXT FROM PREVIOUS CONVERSATION - Your previous session was automatically compacted because it grew too large. Here is a summary of what was discussed:]\n\n${summary}\n\n[END OF PREVIOUS CONTEXT - Continue from here.]`;
+  }
+
+  // Fallback: extract the last few user/assistant exchanges as context
+  try {
+    if (fs.existsSync(transcriptPath)) {
+      const content = fs.readFileSync(transcriptPath, 'utf-8');
+      const messages = parseTranscript(content);
+      const recent = messages.slice(-6); // Last 3 exchanges
+      if (recent.length > 0) {
+        const recap = recent.map(m => `${m.role === 'user' ? 'User' : 'Assistant'}: ${m.content.slice(0, 500)}`).join('\n\n');
+        return `[CONTEXT FROM PREVIOUS CONVERSATION - Your previous session was automatically compacted. Here are the most recent exchanges:]\n\n${recap}\n\n[END OF PREVIOUS CONTEXT - Continue from here.]`;
+      }
+    }
+  } catch {
+    // Best effort
+  }
+
+  return null;
+}
+
+/**
+ * Check if an error is the "Input is too long" API rejection.
+ */
+function isInputTooLongError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return msg.includes('Input is too long') || msg.includes('CONTENT_LENGTH_EXCEEDS_THRESHOLD');
+}
+
 /**
  * Push-based async iterable for streaming user messages to the SDK.
  * Keeps the iterable alive until end() is called, preventing isSingleUserTurn.
@@ -427,7 +509,6 @@ async function runQuery(
       allowedTools: [
         'Bash',
         'Read', 'Write', 'Edit', 'Glob', 'Grep',
-        'WebSearch', 'WebFetch',
         'Task', 'TaskOutput', 'TaskStop',
         'TeamCreate', 'TeamDelete', 'SendMessage',
         'TodoWrite', 'ToolSearch', 'Skill',
@@ -446,6 +527,7 @@ async function runQuery(
             NANOCLAW_CHAT_JID: containerInput.chatJid,
             NANOCLAW_GROUP_FOLDER: containerInput.groupFolder,
             NANOCLAW_IS_MAIN: containerInput.isMain ? '1' : '0',
+            EXA_API_KEY: sdkEnv.EXA_API_KEY || '',
           },
         },
       },
@@ -515,6 +597,16 @@ async function main(): Promise<void> {
     sdkEnv[key] = value;
   }
 
+  // Expose EXA_API_KEY to process.env so the MCP server child process inherits it.
+  if (sdkEnv.EXA_API_KEY) {
+    process.env.EXA_API_KEY = sdkEnv.EXA_API_KEY;
+  }
+
+  // Expose GitHub PAT as GH_TOKEN so the gh CLI authenticates automatically.
+  if (sdkEnv.GITHUB_PAT_KEY) {
+    process.env.GH_TOKEN = sdkEnv.GITHUB_PAT_KEY;
+  }
+
   const __dirname = path.dirname(fileURLToPath(import.meta.url));
   const mcpServerPath = path.join(__dirname, 'ipc-mcp-stdio.js');
 
@@ -539,9 +631,41 @@ async function main(): Promise<void> {
   let resumeAt: string | undefined;
   try {
     while (true) {
+      // Proactive compaction: if the transcript is too large, archive it,
+      // carry over a summary, and start a fresh session so we don't hit
+      // the API's input size limit.
+      const transcriptSize = getTranscriptSize(sessionId);
+      if (transcriptSize > MAX_TRANSCRIPT_BYTES && sessionId) {
+        log(`Transcript too large (${(transcriptSize / 1024).toFixed(0)}KB > ${(MAX_TRANSCRIPT_BYTES / 1024).toFixed(0)}KB limit), compacting session`);
+        const context = archiveAndSummarize(sessionId, containerInput.assistantName);
+        if (context) {
+          prompt = context + '\n\n' + prompt;
+        }
+        sessionId = undefined;
+        resumeAt = undefined;
+      }
+
       log(`Starting query (session: ${sessionId || 'new'}, resumeAt: ${resumeAt || 'latest'})...`);
 
-      const queryResult = await runQuery(prompt, sessionId, mcpServerPath, containerInput, sdkEnv, resumeAt);
+      let queryResult: { newSessionId?: string; lastAssistantUuid?: string; closedDuringQuery: boolean };
+      try {
+        queryResult = await runQuery(prompt, sessionId, mcpServerPath, containerInput, sdkEnv, resumeAt);
+      } catch (queryErr) {
+        // Reactive: if the API rejected the input as too long, retry with a fresh session
+        if (isInputTooLongError(queryErr) && sessionId) {
+          log(`Input too long error, compacting and retrying (was: ${sessionId})`);
+          const context = archiveAndSummarize(sessionId, containerInput.assistantName);
+          if (context) {
+            prompt = context + '\n\n' + prompt;
+          }
+          sessionId = undefined;
+          resumeAt = undefined;
+          queryResult = await runQuery(prompt, sessionId, mcpServerPath, containerInput, sdkEnv, resumeAt);
+        } else {
+          throw queryErr;
+        }
+      }
+
       if (queryResult.newSessionId) {
         sessionId = queryResult.newSessionId;
       }

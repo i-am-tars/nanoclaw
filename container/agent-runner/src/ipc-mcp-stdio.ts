@@ -280,6 +280,99 @@ Use available_groups.json to find the JID for a group. The folder name should be
   },
 );
 
+// --- Exa Web Search ---
+
+const EXA_API_KEY = process.env.EXA_API_KEY;
+
+if (EXA_API_KEY) {
+  server.tool(
+    'web_search',
+    'Search the web for current information. Returns titles, URLs, and content highlights.',
+    {
+      query: z.string().describe('The search query'),
+      num_results: z.number().min(1).max(20).default(5).describe('Number of results (1-20)'),
+      category: z.enum(['general', 'news', 'research paper', 'tweet', 'company', 'people']).optional().describe('Optional category filter'),
+    },
+    async (args) => {
+      try {
+        const body: Record<string, unknown> = {
+          query: args.query,
+          type: 'auto',
+          num_results: args.num_results,
+          contents: { highlights: { max_characters: 4000 } },
+        };
+        if (args.category && args.category !== 'general') {
+          body.category = args.category;
+        }
+
+        const res = await fetch('https://api.exa.ai/search', {
+          method: 'POST',
+          headers: {
+            'x-api-key': EXA_API_KEY,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify(body),
+        });
+
+        if (!res.ok) {
+          const err = await res.text();
+          return { content: [{ type: 'text' as const, text: `Exa API error (${res.status}): ${err}` }], isError: true };
+        }
+
+        const data = await res.json() as { results: Array<{ title: string; url: string; highlights?: string[] }> };
+        const formatted = data.results
+          .map((r, i) => {
+            const highlights = r.highlights?.join('\n') || '';
+            return `${i + 1}. ${r.title}\n   ${r.url}${highlights ? `\n   ${highlights}` : ''}`;
+          })
+          .join('\n\n');
+
+        return { content: [{ type: 'text' as const, text: formatted || 'No results found.' }] };
+      } catch (err) {
+        return { content: [{ type: 'text' as const, text: `Search failed: ${err instanceof Error ? err.message : String(err)}` }], isError: true };
+      }
+    },
+  );
+
+  server.tool(
+    'web_fetch',
+    'Fetch and extract content from a URL.',
+    {
+      url: z.string().url().describe('The URL to fetch content from'),
+    },
+    async (args) => {
+      try {
+        const res = await fetch('https://api.exa.ai/contents', {
+          method: 'POST',
+          headers: {
+            'x-api-key': EXA_API_KEY,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            urls: [args.url],
+            text: { max_characters: 20000 },
+          }),
+        });
+
+        if (!res.ok) {
+          const err = await res.text();
+          return { content: [{ type: 'text' as const, text: `Exa API error (${res.status}): ${err}` }], isError: true };
+        }
+
+        const data = await res.json() as { results: Array<{ title: string; url: string; text?: string }> };
+        const result = data.results[0];
+        if (!result) {
+          return { content: [{ type: 'text' as const, text: 'No content returned.' }] };
+        }
+
+        return { content: [{ type: 'text' as const, text: `# ${result.title}\n${result.url}\n\n${result.text || ''}` }] };
+      } catch (err) {
+        return { content: [{ type: 'text' as const, text: `Fetch failed: ${err instanceof Error ? err.message : String(err)}` }], isError: true };
+      }
+    },
+  );
+}
+
 // Start the stdio transport
 const transport = new StdioServerTransport();
 await server.connect(transport);

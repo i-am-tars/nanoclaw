@@ -1,6 +1,6 @@
-# Andy
+# Tars
 
-You are Andy, a personal assistant. You help with tasks, answer questions, and can schedule reminders.
+You are Tars, a personal assistant. You help with tasks, answer questions, and can schedule reminders.
 
 ## What You Can Do
 
@@ -119,25 +119,18 @@ sqlite3 /workspace/project/store/messages.db "
 
 ### Registered Groups Config
 
-Groups are registered in `/workspace/project/data/registered_groups.json`:
+Groups are stored in SQLite at `/workspace/project/store/messages.db` in the `registered_groups` table. The old `data/registered_groups.json` has been migrated and no longer exists.
 
-```json
-{
-  "1234567890-1234567890@g.us": {
-    "name": "Family Chat",
-    "folder": "family-chat",
-    "trigger": "@Andy",
-    "added_at": "2024-01-31T12:00:00.000Z"
-  }
-}
+```bash
+sqlite3 /workspace/project/store/messages.db "SELECT jid, name, folder, trigger_pattern, requires_trigger FROM registered_groups"
 ```
 
 Fields:
-- **Key**: The WhatsApp JID (unique identifier for the chat)
+- **jid**: Unique identifier for the chat (WhatsApp: `xxx@g.us`, Telegram: `tg:chatId` or `tg:chatId:topicId`)
 - **name**: Display name for the group
 - **folder**: Folder name under `groups/` for this group's files and memory
-- **trigger**: The trigger word (usually same as global, but could differ)
-- **requiresTrigger**: Whether `@trigger` prefix is needed (default: `true`). Set to `false` for solo/personal chats where all messages should be processed
+- **trigger_pattern**: The trigger word (usually same as global, but could differ)
+- **requires_trigger**: Whether `@trigger` prefix is needed (1 = yes, 0 = no). Set to 0 for solo/personal chats where all messages should be processed
 - **added_at**: ISO timestamp when registered
 
 ### Trigger Behavior
@@ -149,11 +142,12 @@ Fields:
 ### Adding a Group
 
 1. Query the database to find the group's JID
-2. Read `/workspace/project/data/registered_groups.json`
-3. Add the new group entry with `containerConfig` if needed
-4. Write the updated JSON back
-5. Create the group folder: `/workspace/project/groups/{folder-name}/`
-6. Optionally create an initial `CLAUDE.md` for the group
+2. Register via SQLite:
+```bash
+sqlite3 /workspace/project/store/messages.db "INSERT INTO registered_groups (jid, name, folder, trigger_pattern, added_at, requires_trigger) VALUES ('JID', 'Name', 'folder-name', '@Tars', datetime('now'), 1)"
+```
+3. Create the group folder: `/workspace/project/groups/{folder-name}/`
+4. Optionally create an initial `CLAUDE.md` for the group
 
 Example folder name conventions:
 - "Family Chat" → `family-chat`
@@ -188,14 +182,17 @@ The directory will appear at `/workspace/extra/webapp` in that group's container
 
 ### Removing a Group
 
-1. Read `/workspace/project/data/registered_groups.json`
-2. Remove the entry for that group
-3. Write the updated JSON back
-4. The group folder and its files remain (don't delete them)
+```bash
+sqlite3 /workspace/project/store/messages.db "DELETE FROM registered_groups WHERE jid = 'JID'"
+```
+
+The group folder and its files remain (don't delete them).
 
 ### Listing Groups
 
-Read `/workspace/project/data/registered_groups.json` and format it nicely.
+```bash
+sqlite3 /workspace/project/store/messages.db "SELECT jid, name, folder, requires_trigger FROM registered_groups"
+```
 
 ---
 
@@ -207,7 +204,27 @@ You can read and write to `/workspace/project/groups/global/CLAUDE.md` for facts
 
 ## Scheduling for Other Groups
 
-When scheduling tasks for other groups, use the `target_group_jid` parameter with the group's JID from `registered_groups.json`:
-- `schedule_task(prompt: "...", schedule_type: "cron", schedule_value: "0 9 * * 1", target_group_jid: "120363336345536173@g.us")`
+When scheduling tasks for other groups, use the `target_group_jid` parameter with the group's JID from the `registered_groups` table:
+- `schedule_task(prompt: "...", schedule_type: "cron", schedule_value: "0 9 * * 1", target_group_jid: "tg:-1003839114337:4")`
 
 The task will run in that group's context with access to their files and memory.
+
+### Checking Scheduled Tasks
+
+Tasks are stored in SQLite. To list all tasks:
+
+```bash
+sqlite3 /workspace/project/store/messages.db "SELECT id, group_folder, prompt, schedule_type, schedule_value, next_run, status FROM scheduled_tasks WHERE status = 'active'"
+```
+
+To check a specific group's tasks:
+
+```bash
+sqlite3 /workspace/project/store/messages.db "SELECT id, prompt, schedule_value, next_run, status FROM scheduled_tasks WHERE group_folder = 'main'"
+```
+
+To delete a task:
+
+```bash
+sqlite3 /workspace/project/store/messages.db "DELETE FROM task_run_logs WHERE task_id = 'TASK_ID'; DELETE FROM scheduled_tasks WHERE id = 'TASK_ID'"
+```

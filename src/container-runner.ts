@@ -204,7 +204,7 @@ function buildVolumeMounts(
  * Secrets are never written to disk or mounted as files.
  */
 function readSecrets(): Record<string, string> {
-  return readEnvFile(['CLAUDE_CODE_OAUTH_TOKEN', 'ANTHROPIC_API_KEY']);
+  return readEnvFile(['CLAUDE_CODE_OAUTH_TOKEN', 'ANTHROPIC_API_KEY', 'ANTHROPIC_BASE_URL', 'EXA_API_KEY', 'GITHUB_PAT_KEY']);
 }
 
 function buildContainerArgs(
@@ -215,6 +215,13 @@ function buildContainerArgs(
 
   // Pass host timezone so container's local time matches the user's
   args.push('-e', `TZ=${TIMEZONE}`);
+
+  // Mount Kiro gateway TLS cert and trust it inside the container
+  const kiroCert = '/home/dev/.kiro-gateway/tls/cert.pem';
+  if (fs.existsSync(kiroCert)) {
+    args.push('-v', `${kiroCert}:/etc/kiro-cert.pem:ro`);
+    args.push('-e', 'NODE_EXTRA_CA_CERTS=/etc/kiro-cert.pem');
+  }
 
   // Run as host user so bind-mounted files are accessible.
   // Skip when running as root (uid 0), as the container's node user (uid 1000),

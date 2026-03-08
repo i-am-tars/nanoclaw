@@ -1,4 +1,4 @@
-import { Bot } from 'grammy';
+import { Api, Bot } from 'grammy';
 
 import { ASSISTANT_NAME, TRIGGER_PATTERN } from '../config.js';
 import { logger } from '../logger.js';
@@ -21,6 +21,80 @@ function parseTgJid(jid: string): { chatId: string; threadId?: number } {
     chatId: parts[0],
     threadId: parts[1] ? parseInt(parts[1]) : undefined,
   };
+}
+
+// Bot pool for agent teams: send-only Api instances (no polling)
+const poolApis: Api[] = [];
+// Maps "{groupFolder}:{senderName}" → pool Api index for stable assignment
+const senderBotMap = new Map<string, number>();
+let nextPoolIndex = 0;
+
+/**
+ * Initialize send-only Api instances for the bot pool.
+ */
+export async function initBotPool(tokens: string[]): Promise<void> {
+  for (const token of tokens) {
+    try {
+      const api = new Api(token);
+      const me = await api.getMe();
+      poolApis.push(api);
+      logger.info(
+        { username: me.username, id: me.id, poolSize: poolApis.length },
+        'Pool bot initialized',
+      );
+    } catch (err) {
+      logger.error({ err }, 'Failed to initialize pool bot');
+    }
+  }
+  if (poolApis.length > 0) {
+    logger.info({ count: poolApis.length }, 'Telegram bot pool ready');
+  }
+}
+
+/**
+ * Send a message via a pool bot assigned to the given sender name.
+ * Assigns bots round-robin; subsequent messages from the same sender
+ * in the same group always use the same bot.
+ */
+export async function sendPoolMessage(
+  jid: string,
+  text: string,
+  sender: string,
+  groupFolder: string,
+): Promise<void> {
+  if (poolApis.length === 0) return;
+
+  const key = `${groupFolder}:${sender}`;
+  let idx = senderBotMap.get(key);
+  if (idx === undefined) {
+    idx = nextPoolIndex % poolApis.length;
+    nextPoolIndex++;
+    senderBotMap.set(key, idx);
+    try {
+      await poolApis[idx].setMyName(sender);
+      await new Promise((r) => setTimeout(r, 2000));
+      logger.info({ sender, groupFolder, poolIndex: idx }, 'Assigned and renamed pool bot');
+    } catch (err) {
+      logger.warn({ sender, err }, 'Failed to rename pool bot (sending anyway)');
+    }
+  }
+
+  const api = poolApis[idx];
+  try {
+    const { chatId, threadId } = parseTgJid(jid);
+    const opts = threadId ? { message_thread_id: threadId } : {};
+    const MAX_LENGTH = 4096;
+    if (text.length <= MAX_LENGTH) {
+      await api.sendMessage(chatId, text, opts);
+    } else {
+      for (let i = 0; i < text.length; i += MAX_LENGTH) {
+        await api.sendMessage(chatId, text.slice(i, i + MAX_LENGTH), opts);
+      }
+    }
+    logger.info({ jid, sender, poolIndex: idx, length: text.length }, 'Pool message sent');
+  } catch (err) {
+    logger.error({ jid, sender, err }, 'Failed to send pool message');
+  }
 }
 
 export interface TelegramChannelOpts {
@@ -127,6 +201,11 @@ export class TelegramChannel implements Channel {
       // Use the matched JID (topic-specific or base)
       const matchedJid = groups[chatJid] ? chatJid : baseJid;
 
+      // Ensure topic JID exists in chats table (FK constraint)
+      if (matchedJid !== baseJid) {
+        this.opts.onChatMetadata(matchedJid, timestamp, chatName, 'telegram', isGroup);
+      }
+
       // Deliver message — startMessageLoop() will pick it up
       this.opts.onMessage(matchedJid, {
         id: msgId,
@@ -164,6 +243,10 @@ export class TelegramChannel implements Channel {
 
       const isGroup = ctx.chat.type === 'group' || ctx.chat.type === 'supergroup';
       this.opts.onChatMetadata(baseJid, timestamp, undefined, 'telegram', isGroup);
+      // Ensure topic JID exists in chats table (FK constraint)
+      if (matchedJid !== baseJid) {
+        this.opts.onChatMetadata(matchedJid, timestamp, undefined, 'telegram', isGroup);
+      }
       this.opts.onMessage(matchedJid, {
         id: ctx.message.message_id.toString(),
         chat_jid: matchedJid,
